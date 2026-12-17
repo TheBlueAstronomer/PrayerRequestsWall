@@ -19,25 +19,36 @@ services:
     # eat, a leak gets OOM-killed and `restart: always` brings it back in seconds
     # instead of wedging the whole host for 32 days.
     #
-    # 768m, down from 1600m. The 1600m figure existed only to clear a healthy single
-    # Chromium's 0.9-1.4 GB band. There is no Chromium now: the S1 spike measured a
-    # live Baileys socket at 102.4 MB peak RSS, of which 80.5 MB is the Node runtime
-    # itself. This process is that socket PLUS the Next.js 16 production server and
-    # tsx's resident esbuild, so budget ~250-350 MB steady state.
+    # 896m, up from 768m (2026-12), together with the V8 heap cap in `environment:`.
     #
-    # 768m is roughly 2x that budget, and errs deliberately in the same direction the
-    # 1600m choice did: a limit set just above the expected band OOM-kills HEALTHY
-    # containers, and we have a measured Baileys number but no measured Next.js one.
-    # Tighten to ~512m at S6 once `docker stats` has produced a real steady-state
-    # figure (BUGFIX-WHATSAPP-LEAK-AND-DELIVERY.md A-AC-8 wants steady state >=15%
-    # below the limit; 300 MB under a 768m cap already clears that by a wide margin).
-    # Even un-tightened this hands ~830 MB back to the 1.98 GB box, which also runs
-    # nginx, certbot, the Ops Agent and sshd.
+    # History: 1600m covered Chromium. 768m was set at the Baileys migration and measured
+    # at 265 MB idle and 319.5 MB with a live session (BAILEYS-MIGRATION-PLAN.md). From
+    # late October the /api/health uptime check started failing in 14 s to 3 min bursts
+    # (about 26 by 2026-12-11, more each week, all in Indian daytime). That is the shape
+    # of this container being SIGKILLed at the cap and `restart: always` bringing it
+    # back. Next.js's own process handlers log and swallow JS errors instead of exiting
+    # (next/dist/server/next-server.js), so the cgroup OOM killer is the one thing left
+    # that kills this process without a word in the app's log.
+    #
+    # The arithmetic that makes 768m tight: unless told otherwise, V8 sizes its heap
+    # from the memory it detects (somewhere between a quarter and a half of this 2 GB
+    # box, depending on the Node version), not from this cgroup's cap, and lets the heap
+    # grow towards that before collecting hard. The cgroup also holds more than that one node:
+    # `npm start` is a node process, tsx's CLI is a second one that spawns the server as
+    # a third, and tsx keeps an esbuild service resident. A full default heap plus native
+    # memory plus those parents can pass 768m with no leak at all.
+    #
+    # 896m, not more: the migration measured 743 MB free on the host with this container
+    # at ~320 MB, so even a container pinned at the new cap leaves the host ~170 MB, and
+    # the host must not go back to living in swap. memswap_limit stays equal to mem_limit:
+    # still no swap for this cgroup, still a fast OOM-kill-and-restart rather than a slow
+    # host-wide wedge. The [proc:mem] lines (src/lib/processHealth.ts) now show real
+    # figures, so set this from data next time rather than from either guess.
     #
     # This VM is cgroup v2, so memswap_limit is honoured without the swapaccount=1
     # kernel flag that cgroup v1 required.
-    mem_limit: 768m
-    memswap_limit: 768m
+    mem_limit: 896m
+    memswap_limit: 896m
     # shm_size deliberately absent. The old `shm_size: '1gb'` existed for Chromium's
     # /dev/shm and nothing else. Baileys is a WebSocket client with no shared-memory
     # surface, so Docker's 64m default is ample — and unlike a 1 GB tmpfs it cannot
@@ -77,6 +88,15 @@ services:
       # `environment:` also takes precedence over `env_file:`, so a stale or
       # hand-edited .env can never override it.
       - WA_AUTH_PATH=/app/.baileys_auth
+      # Cap V8's heap well under mem_limit, so V8 collects garbage hard BEFORE the
+      # container reaches the cap, and a genuine JS-heap leak dies with "FATAL ERROR: ...
+      # JavaScript heap out of memory" in Cloud Logging instead of a silent SIGKILL.
+      # 448 MB of old space leaves ~450 MB of the 896m cap for the young generation,
+      # native memory (Baileys' crypto and socket buffers, better-sqlite3) and the npm,
+      # tsx and esbuild processes. The [proc:start] line logs the limit in force
+      # (heapLimitMb, which adds the young generation to this figure). Every node process
+      # in the container inherits it, which is harmless: none of the others comes near.
+      - NODE_OPTIONS=--max-old-space-size=448
     env_file:
       - /var/intercessor/app/.env
     logging:
